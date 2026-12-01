@@ -1,0 +1,227 @@
+/* ==========================================================
+   RealDeal IT — shared site engine (all pages)
+   - Eased smooth scrolling (mouse/trackpad); native scrolling on touch
+   - .section video scenes: pinned while their video plays with the scroll
+   - Scroll-driven reveal: writes --r on sections and [data-reveal] blocks
+   - Contact video: real buttons over the drawn ones
+   - Mobile menu, in-page links, equipment filter, enquiry form
+   ========================================================== */
+(() => {
+  const root = document.documentElement;
+  const stage = document.getElementById('smooth');
+  const progress = document.getElementById('progress');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  /* Eased scrolling only for mouse/trackpad devices; touch keeps native momentum + CSS sticky */
+  const smooth = !reduced && matchMedia('(hover: hover) and (pointer: fine)').matches;
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  document.querySelectorAll('[data-year]').forEach(el => el.textContent = new Date().getFullYear());
+  if (smooth) { root.classList.add('smooth'); if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; }
+
+  const scenes = [...document.querySelectorAll('.section')].map(s => ({
+    s, v: s.querySelector('video'), top: 0, h: 0, shown: 0, r: -1, loaded: false, ready: false,
+    intro: s.hasAttribute('data-intro'), contact: s.classList.contains('contact'),
+    start: parseFloat(s.dataset.start || 0),         /* data-start="0.3": video begins 30% in            */
+    entry: parseFloat(s.dataset.entry || 0)          /* data-entry="0.35": first 35% plays while arriving */
+  }));
+  const blocks = [...document.querySelectorAll('[data-reveal]')].map(el => ({ el, top: 0, r: -1 }));
+
+  let cur = scrollY, vh = innerHeight, last = performance.now(), running = false;
+  const introStart = performance.now();
+  const docTop = el => el.getBoundingClientRect().top + (smooth ? cur : scrollY);
+  /* layout position, ignoring animation transforms (used for link targets) */
+  const layoutTop = el => { let y = 0; for (let e = el; e; e = e.offsetParent) y += e.offsetTop; return y; };
+
+  /* ---------- Video loading: near the viewport only ---------- */
+  function load(sc) {
+    if (sc.loaded || !sc.v) return; sc.loaded = true;
+    sc.v.preload = 'auto'; sc.v.src = sc.v.dataset.src; sc.v.load();
+    sc.v.addEventListener('loadedmetadata', () => {
+      if (reduced) sc.v.currentTime = Math.max(0, sc.v.duration - .05);   // show the finished frame
+      else kick();
+    }, { once: true });
+    if (!reduced) sc.v.addEventListener('seeked', () => kick());
+  }
+
+  /* ---------- Layout cache ---------- */
+  function layout() {
+    vh = innerHeight;
+    scenes.forEach(sc => {
+      sc.top = docTop(sc.s); sc.h = sc.s.offsetHeight;
+      /* content taller than the screen pans from top to bottom while the video plays */
+      const c = sc.s.querySelector('.content:not(.sr-only)'), pin = sc.s.querySelector('.pin');
+      if (c && pin) {
+        const cs = getComputedStyle(pin);
+        const room = pin.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+        const over = Math.max(0, c.offsetHeight - room + 64);   // 64px keeps the end clear of the counter
+        sc.s.style.setProperty('--over', over + 'px');
+      }
+    });
+    blocks.forEach(b => { b.top = docTop(b.el); });
+    if (smooth) document.body.style.height = stage.getBoundingClientRect().height + 'px';
+    kick();
+  }
+  if (stage) new ResizeObserver(layout).observe(stage);
+  addEventListener('resize', layout);
+  addEventListener('load', layout);
+
+  /* ---------- Main loop: eased scroll → pin → video scrub → reveal values ---------- */
+  function frame(now) {
+    const dt = Math.min(64, now - last); last = now;
+    const target = scrollY;
+    if (smooth) {
+      cur += (target - cur) * (1 - Math.pow(0.9, dt / 16.67));   // frame-rate independent easing
+      if (Math.abs(target - cur) < 0.1) cur = target;
+      stage.style.transform = `translate3d(0,${-cur.toFixed(2)}px,0)`;
+    } else cur = target;
+    let busy = cur !== target;
+
+    scenes.forEach(sc => {
+      const { s, v, top, h } = sc;
+      const run = Math.max(1, h - vh);                 // scroll distance while pinned
+      const o = clamp((top - cur) / vh, 0, 1);         // entering
+      const t = clamp((cur - top) / run, 0, 1);        // video progress
+      const e = clamp((cur - top - run) / vh, 0, 1);   // leaving
+      const near = top - cur < vh * 1.6 && cur - (top + h) < vh * .6;
+      if (near) {
+        load(sc);
+        s.style.setProperty('--o', o.toFixed(4));
+        s.style.setProperty('--t', t.toFixed(4));
+        s.style.setProperty('--e', e.toFixed(4));
+        if (smooth) s.style.setProperty('--pin', clamp(cur - top, 0, run).toFixed(2) + 'px');
+      }
+
+      /* Content reveal follows the scroll; the first scene of a page opens on load */
+      let r;
+      if (sc.intro) { r = clamp((now - introStart - 150) / 1400, 0, 1); if (r < 1) busy = true; }
+      else r = clamp(((1 - o) + t - .5) / .65, 0, 1);
+      if (Math.abs(r - sc.r) > .0005) { sc.r = r; s.style.setProperty('--r', r.toFixed(4)); }
+
+      const vt = sc.start + (1 - sc.start) * (sc.entry * (1 - o) + (1 - sc.entry) * t);   // video position (0 → 1)
+
+      /* Contact video: real buttons switch on when the drawn buttons appear */
+      if (sc.contact) {
+        const ready = vt > .72 && e < .5;
+        if (ready !== sc.ready) { sc.ready = ready; s.classList.toggle('cta-ready', ready); }
+      }
+
+      /* Video time follows the scroll, eased so quick flicks still look like playback */
+      if (near && v && !reduced && v.readyState >= 1 && v.duration) {
+        const goal = vt * (v.duration - .04);
+        sc.shown += (goal - sc.shown) * (1 - Math.pow(0.82, dt / 16.67));
+        if (Math.abs(goal - sc.shown) < .004) sc.shown = goal; else busy = true;
+        if (!v.seeking && Math.abs(v.currentTime - sc.shown) > .015) v.currentTime = sc.shown;
+        if (v.seeking) busy = true;
+      }
+    });
+
+    /* Content blocks open as they rise into the lower part of the screen */
+    blocks.forEach(b => {
+      const r = clamp((cur + vh * .92 - b.top) / (vh * .38), 0, 1);
+      if (Math.abs(r - b.r) > .0005) { b.r = r; b.el.style.setProperty('--r', r.toFixed(4)); }
+    });
+
+    const max = (smooth ? parseFloat(document.body.style.height) : root.scrollHeight) - vh;
+    if (progress) progress.style.transform = `scaleX(${max > 0 ? clamp(cur / max, 0, 1) : 0})`;
+
+    running = busy;
+    if (running) requestAnimationFrame(frame);
+  }
+  function kick() { if (!running) { running = true; last = performance.now(); requestAnimationFrame(frame); } }
+  addEventListener('scroll', kick, { passive: true });
+
+  /* ---------- In-page links glide to their target ---------- */
+  function targetY(el) {
+    const sec = el.closest('.section');
+    if (sec) {
+      const top = docTop(sec);
+      /* the contact video lands on its finished composition, buttons ready */
+      return sec.classList.contains('contact') ? top + sec.offsetHeight - vh : top;
+    }
+    return layoutTop(el) - 100;
+  }
+  document.querySelectorAll('a[href*="#"]').forEach(a => a.addEventListener('click', e => {
+    const url = new URL(a.href, location.href);
+    if (url.pathname !== location.pathname || url.search !== location.search) return;   // another page
+    const id = url.hash.slice(1);
+    const el = id && document.getElementById(id);
+    if (!el) return;
+    e.preventDefault();
+    if (el.closest('.cat-group[hidden]') || (el.classList.contains('cat-group') && el.hidden)) applyFilter('all');
+    scrollTo({ top: targetY(el), behavior: smooth || reduced ? 'auto' : 'smooth' });
+    history.replaceState(null, '', '#' + id);
+  }));
+
+  /* Keyboard users: keep the focused element on screen while the stage is transformed */
+  if (stage) stage.addEventListener('focusin', e => {
+    if (!smooth) return;
+    const box = e.target.getBoundingClientRect();
+    if (box.top < 90 || box.bottom > vh - 20) {
+      const sec = e.target.closest('.section');
+      scrollTo(0, sec ? docTop(sec) : docTop(e.target) - vh / 2);
+    }
+  });
+
+  /* ---------- Menu: mobile toggle + mega menu (hover on desktop, tap/click/keyboard everywhere) ---------- */
+  const menu = document.getElementById('menu'), nav = document.getElementById('nav');
+  if (menu && nav) {
+    const items = [...nav.querySelectorAll('.item')];
+    const closeItems = except => items.forEach(it => { if (it !== except) { it.classList.remove('open'); it.querySelector('.trigger').setAttribute('aria-expanded', 'false'); } });
+    menu.onclick = () => { const open = nav.classList.toggle('open'); menu.setAttribute('aria-expanded', open); if (!open) closeItems(); };
+    nav.querySelectorAll('a').forEach(a => a.addEventListener('click', () => { nav.classList.remove('open'); menu.setAttribute('aria-expanded', 'false'); closeItems(); a.blur(); }));
+    items.forEach(it => {
+      const t = it.querySelector('.trigger');
+      t.addEventListener('click', e => { e.stopPropagation(); const open = !it.classList.contains('open'); closeItems(it); it.classList.toggle('open', open); t.setAttribute('aria-expanded', open); });
+    });
+    document.addEventListener('click', e => { if (!nav.contains(e.target)) closeItems(); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeItems(); if (document.activeElement && nav.contains(document.activeElement)) document.activeElement.blur(); } });
+  }
+
+  /* ---------- Equipment catalog filter ---------- */
+  const filterBtns = [...document.querySelectorAll('[data-filter]')];
+  function applyFilter(cat) {
+    filterBtns.forEach(b => b.setAttribute('aria-pressed', b.dataset.filter === cat));
+    document.querySelectorAll('.cat-group').forEach(g => { g.hidden = cat !== 'all' && g.id !== cat; });
+    layout();
+  }
+  filterBtns.forEach(b => b.addEventListener('click', () => applyFilter(b.dataset.filter)));
+
+  /* ---------- Enquiry form: opens the visitor's email app with the message filled in ---------- */
+  const form = document.getElementById('enquiry-form');
+  if (form) {
+    const topic = new URLSearchParams(location.search).get('topic');
+    const sel = form.elements.topic;
+    /* links such as contact.html?topic=networking pre-select the matching option */
+    const ALIAS = { equipment: 'servers', workstations: 'laptops', sourcing: 'services', procurement: 'services', support: 'services' };
+    const key = topic && (ALIAS[topic] || topic);
+    if (key && sel) [...sel.options].forEach(o => { if (o.dataset.key === key) sel.value = o.value; });
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      if (!form.reportValidity()) return;
+      const f = form.elements, to = form.dataset.to;
+      /* every filled-in field becomes a labelled line; the message goes last */
+      const lines = [];
+      [...f].forEach(el => {
+        if (!el.name || el.name === 'message' || !el.value.trim()) return;
+        const label = (form.querySelector(`label[for="${el.id}"]`)?.childNodes[0]?.textContent || el.name).trim();
+        lines.push(`${label}: ${el.value.trim()}`);
+      });
+      const subject = `Quote request: ${f.topic.value}${f.company.value ? ' (' + f.company.value + ')' : ''}`;
+      const body = lines.join('\n') + (f.message.value.trim() ? '\n\n' + f.message.value.trim() : '');
+      location.href = `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+      const st = document.getElementById('form-status');
+      if (st) st.textContent = 'Your email app should now open with your enquiry ready to send.';
+    });
+  }
+
+  /* ---------- Start ---------- */
+  if (reduced) scenes.forEach(load);
+  layout();
+  /* Links from other pages (page.html#section): land below the header once the page has settled,
+     after the browser's own jump, with any catalog filter cleared */
+  if (location.hash && document.getElementById(location.hash.slice(1))) {
+    const el = document.getElementById(location.hash.slice(1));
+    const go = () => { if (el.closest('.cat-group[hidden]')) applyFilter('all'); layout(); scrollTo(0, targetY(el)); cur = scrollY; kick(); };
+    requestAnimationFrame(go);
+    addEventListener('load', () => setTimeout(go, 60), { once: true });
+  }
+})();
