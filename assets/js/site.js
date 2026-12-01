@@ -18,7 +18,8 @@
   if (smooth) { root.classList.add('smooth'); if ('scrollRestoration' in history) history.scrollRestoration = 'manual'; }
 
   const scenes = [...document.querySelectorAll('.section')].map(s => ({
-    s, v: s.querySelector('video'), top: 0, h: 0, shown: 0, r: -1, loaded: false, ready: false,
+    s, cv: s.querySelector('canvas.seq'), top: 0, h: 0, shown: 0, r: -1, loaded: false, ready: false,
+    imgs: [], n: 0, queue: [], inflight: 0, drawn: -1, dirty: false, vals: {},
     intro: s.hasAttribute('data-intro'), contact: s.classList.contains('contact'),
     start: parseFloat(s.dataset.start || 0),         /* data-start="0.3": video begins 30% in            */
     entry: parseFloat(s.dataset.entry || 0)          /* data-entry="0.35": first 35% plays while arriving */
@@ -31,16 +32,58 @@
   /* layout position, ignoring animation transforms (used for link targets) */
   const layoutTop = el => { let y = 0; for (let e = el; e; e = e.offsetParent) y += e.offsetTop; return y; };
 
-  /* ---------- Video loading: near the viewport only ---------- */
+  /* ---------- Frame sequences ----------
+     Each video is a folder of still frames (assets/frames/<name>/001.webp ...) drawn onto a
+     <canvas>. Drawing a ready image never stalls, unlike seeking inside a video file, so
+     scroll playback stays smooth. Frames load coarse-to-fine (every 16th, 8th, 4th ...), so
+     scrubbing works almost immediately and sharpens as the rest arrive. */
   function load(sc) {
-    if (sc.loaded || !sc.v) return; sc.loaded = true;
-    sc.v.preload = 'auto'; sc.v.src = sc.v.dataset.src; sc.v.load();
-    sc.v.addEventListener('loadedmetadata', () => {
-      if (reduced) sc.v.currentTime = Math.max(0, sc.v.duration - .05);   // show the finished frame
-      else kick();
-    }, { once: true });
-    if (!reduced) sc.v.addEventListener('seeked', () => kick());
+    if (sc.loaded || !sc.cv) return; sc.loaded = true;
+    const n = sc.n = +sc.cv.dataset.frames;
+    sc.imgs = new Array(n);
+    if (reduced) sc.queue = [n - 1];                 // reduced motion: only the finished frame
+    else {
+      const seen = new Set();
+      [0, n - 1].forEach(i => { seen.add(i); sc.queue.push(i); });
+      for (const step of [16, 8, 4, 2, 1]) for (let i = 0; i < n; i += step) if (!seen.has(i)) { seen.add(i); sc.queue.push(i); }
+    }
+    pump(sc);
   }
+  function pump(sc) {
+    while (sc.inflight < 6 && sc.queue.length) {
+      const i = sc.queue.shift(), img = new Image();
+      sc.inflight++;
+      img.decoding = 'async';
+      img.src = `assets/frames/${sc.cv.dataset.seq}/${String(i + 1).padStart(3, '0')}.webp`;
+      const done = ok => { sc.inflight--; if (ok) { sc.imgs[i] = img; sc.dirty = true; kick(); } pump(sc); };
+      img.onload = () => (img.decode ? img.decode() : Promise.resolve()).then(() => done(true), () => done(true));
+      img.onerror = () => done(false);
+    }
+  }
+  /* canvas backing size follows its on-screen size (capped for performance) */
+  const sizeCanvas = sc => {
+    const cv = sc.cv, r = cv.getBoundingClientRect();
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    const w = Math.min(2200, Math.round(cv.offsetWidth * dpr)), h = Math.round(w * cv.offsetHeight / Math.max(1, cv.offsetWidth));
+    if (w && h && (cv.width !== w || cv.height !== h)) { cv.width = w; cv.height = h; sc.dirty = true; }
+  };
+  const ro = new ResizeObserver(entries => entries.forEach(en => { const sc = scenes.find(x => x.cv === en.target); if (sc) { sizeCanvas(sc); kick(); } }));
+  scenes.forEach(sc => { if (sc.cv) { sc.ctx = sc.cv.getContext('2d'); ro.observe(sc.cv); sizeCanvas(sc); } });
+  function draw(sc, want) {
+    const n = sc.n; if (!n) return;
+    let idx = -1;
+    for (let d = 0; d < n; d++) {                     // nearest frame that has arrived
+      if (sc.imgs[want - d]) { idx = want - d; break; }
+      if (sc.imgs[want + d]) { idx = want + d; break; }
+    }
+    if (idx < 0 || (idx === sc.drawn && !sc.dirty)) return;
+    const img = sc.imgs[idx], cv = sc.cv, ctx = sc.ctx;
+    const k = Math.max(cv.width / img.naturalWidth, cv.height / img.naturalHeight);   // cover fit
+    const w = img.naturalWidth * k, h = img.naturalHeight * k;
+    ctx.drawImage(img, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
+    sc.drawn = idx; sc.dirty = false;
+  }
+  const setVar = (sc, k, v) => { if (sc.vals[k] !== v) { sc.vals[k] = v; sc.s.style.setProperty(k, v); } };
 
   /* ---------- Layout cache ---------- */
   function layout() {
@@ -76,7 +119,7 @@
     let busy = cur !== target;
 
     scenes.forEach(sc => {
-      const { s, v, top, h } = sc;
+      const { s, top, h } = sc;
       const run = Math.max(1, h - vh);                 // scroll distance while pinned
       const o = clamp((top - cur) / vh, 0, 1);         // entering
       const t = clamp((cur - top) / run, 0, 1);        // video progress
@@ -84,10 +127,10 @@
       const near = top - cur < vh * 1.6 && cur - (top + h) < vh * .6;
       if (near) {
         load(sc);
-        s.style.setProperty('--o', o.toFixed(4));
-        s.style.setProperty('--t', t.toFixed(4));
-        s.style.setProperty('--e', e.toFixed(4));
-        if (smooth) s.style.setProperty('--pin', clamp(cur - top, 0, run).toFixed(2) + 'px');
+        setVar(sc, '--o', o.toFixed(4));
+        setVar(sc, '--t', t.toFixed(4));
+        setVar(sc, '--e', e.toFixed(4));
+        if (smooth) setVar(sc, '--pin', clamp(cur - top, 0, run).toFixed(2) + 'px');
       }
 
       /* Content reveal follows the scroll; the first scene of a page opens on load */
@@ -104,13 +147,13 @@
         if (ready !== sc.ready) { sc.ready = ready; s.classList.toggle('cta-ready', ready); }
       }
 
-      /* Video time follows the scroll, eased so quick flicks still look like playback */
-      if (near && v && !reduced && v.readyState >= 1 && v.duration) {
-        const goal = vt * (v.duration - .04);
-        sc.shown += (goal - sc.shown) * (1 - Math.pow(0.82, dt / 16.67));
-        if (Math.abs(goal - sc.shown) < .004) sc.shown = goal; else busy = true;
-        if (!v.seeking && Math.abs(v.currentTime - sc.shown) > .015) v.currentTime = sc.shown;
-        if (v.seeking) busy = true;
+      /* Frame follows the scroll. Smooth (desktop) scrolling is already eased; on touch
+         a light easing evens out uneven scroll steps. */
+      if (near && sc.n) {
+        const goal = reduced ? sc.n - 1 : vt * (sc.n - 1);
+        if (smooth || reduced) sc.shown = goal;
+        else { sc.shown += (goal - sc.shown) * (1 - Math.pow(.6, dt / 16.67)); if (Math.abs(goal - sc.shown) < .05) sc.shown = goal; else busy = true; }
+        draw(sc, Math.round(sc.shown));
       }
     });
 
@@ -212,6 +255,17 @@
       if (st) st.textContent = 'Your email app should now open with your enquiry ready to send.';
     });
   }
+
+  /* ---------- Track order form: opens an email with the order number ---------- */
+  const track = document.getElementById('track-form');
+  if (track) track.addEventListener('submit', e => {
+    e.preventDefault();
+    if (!track.reportValidity()) return;
+    const f = track.elements;
+    const body = `Order number: ${f.order.value}\nEmail: ${f.email.value}` + (f.company.value ? `\nCompany: ${f.company.value}` : '');
+    location.href = `mailto:${track.dataset.to}?subject=${encodeURIComponent('Order status request: ' + f.order.value)}&body=${encodeURIComponent(body)}`;
+    document.getElementById('track-status').textContent = 'Your email app should now open with your request ready to send.';
+  });
 
   /* ---------- Start ---------- */
   if (reduced) scenes.forEach(load);
